@@ -7,34 +7,23 @@ from webdriver_manager.chrome import ChromeDriverManager
 from bs4 import BeautifulSoup
 from pymongo import MongoClient
 from datetime import date
-import time, re
-import requests
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import requests
+import time
+import re
 
 # ===============================
-# 2. SELENIUM SETUP (CHỈ LẤY LINK)
-# ===============================
-options = webdriver.ChromeOptions()
-options.add_argument("--disable-blink-features=AutomationControlled")
-options.add_argument("--start-maximized")
-
-driver = webdriver.Chrome(
-    service=Service(ChromeDriverManager().install()),
-    options=options
-)
-
-# ===============================
-# 3. MONGODB
+# 2. MONGODB SETUP
 # ===============================
 client = MongoClient("mongodb://localhost:27017/")
-db = client["goodreads_level3"]
+db = client["goodreads_final"]
 books_col = db["books"]
 metrics_col = db["book_metrics_daily"]
 
 metrics_col.create_index([("book_id", 1), ("date", 1)], unique=True)
 
 # ===============================
-# 4. UTIL
+# 3. UTIL
 # ===============================
 def make_book_id(url):
     return "GR_" + url.split("/")[-1].split("-")[0]
@@ -44,9 +33,9 @@ HEADERS = {
 }
 
 # ===============================
-# 5. REQUESTS – CRAWL NHANH
+# 4. CRAWL CHI TIẾT (REQUESTS – NHANH)
 # ===============================
-def crawl_book_fast(book_url):
+def crawl_book_fast(book_url, genre):
     try:
         r = requests.get(book_url, headers=HEADERS, timeout=10)
         if r.status_code != 200:
@@ -82,7 +71,8 @@ def crawl_book_fast(book_url):
             "avg_rating": avg_rating,
             "review_count": review_count,
             "publish_year": publish_year,
-            "cover_image": cover_image
+            "cover_image": cover_image,
+            "genres": [genre]
         }
 
     except Exception as e:
@@ -90,7 +80,19 @@ def crawl_book_fast(book_url):
         return None
 
 # ===============================
-# 6. LẤY LINK BẰNG SELENIUM
+# 5. SELENIUM SETUP (CHỈ LẤY LINK)
+# ===============================
+options = webdriver.ChromeOptions()
+options.add_argument("--disable-blink-features=AutomationControlled")
+options.add_argument("--start-maximized")
+
+driver = webdriver.Chrome(
+    service=Service(ChromeDriverManager().install()),
+    options=options
+)
+
+# ===============================
+# 6. LẤY LINK SÁCH
 # ===============================
 GENRES = [
     "art", "biography", "business", "chick-lit", "christian", "classics",
@@ -101,10 +103,9 @@ GENRES = [
     "science-fiction", "self-help", "suspense", "spirituality",
     "sports", "thriller", "travel", "young-adult"
 ]
-MAX_PAGES = 20
-# MAX_BOOKS = 5   # test nhanh
 
-book_urls = []
+MAX_PAGES = 1  # mỗi genre
+book_urls = set()  # set để tránh trùng
 
 for genre in GENRES:
     for page in range(1, MAX_PAGES + 1):
@@ -115,23 +116,19 @@ for genre in GENRES:
         soup = BeautifulSoup(driver.page_source, "html.parser")
         links = soup.select("a.bookTitle")
 
-        for a in (links):
-            book_urls.append("https://www.goodreads.com" + a["href"])
+        for a in links:
+            book_urls.add("https://www.goodreads.com" + a["href"])
 
-        # for i, a in enumerate(links):
-        #     if i >= MAX_BOOKS:
-        #         break
-        #     book_urls.append("https://www.goodreads.com" + a["href"])
-
-print(f"🔗 Collected {len(book_urls)} book URLs")
+        print(f"📄 {genre} | page {page} → total links: {len(book_urls)}")
 
 driver.quit()
+print(f"\n🔗 TOTAL BOOK LINKS: {len(book_urls)}")
 
 # ===============================
-# 7. MULTI-THREAD CRAWL + SAVE
+# 7. ĐA LUỒNG CRAWL + LƯU DB
 # ===============================
-with ThreadPoolExecutor(max_workers=10) as executor:
-    futures = [executor.submit(crawl_book_fast, url) for url in book_urls]
+with ThreadPoolExecutor(max_workers=15) as executor:
+    futures = [executor.submit(crawl_book_fast, url, genre) for url in book_urls]
 
     for future in as_completed(futures):
         data = future.result()
@@ -140,6 +137,7 @@ with ThreadPoolExecutor(max_workers=10) as executor:
 
         book_id = make_book_id(data["book_url"])
 
+        # LƯU THÔNG TIN TĨNH
         books_col.update_one(
             {"_id": book_id},
             {"$set": {
@@ -147,11 +145,13 @@ with ThreadPoolExecutor(max_workers=10) as executor:
                 "author": data["author"],
                 "publish_year": data["publish_year"],
                 "cover_image": data["cover_image"],
-                "book_url": data["book_url"]
+                "book_url": data["book_url"],
+                "genres": {"$each": data["genres"]}
             }},
             upsert=True
         )
 
+        # LƯU METRICS THEO NGÀY
         metrics_col.update_one(
             {"book_id": book_id, "date": str(date.today())},
             {"$setOnInsert": {
@@ -163,4 +163,4 @@ with ThreadPoolExecutor(max_workers=10) as executor:
 
         print("✅ Saved:", data["title"])
 
-print("🎉 DONE – Level 3 crawler")
+print("\n🎉 DONE – Crawl nhanh, sạch, không trùng")
